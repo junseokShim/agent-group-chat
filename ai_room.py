@@ -20,7 +20,7 @@ DEFAULT_AGENTS = {  # 이름: {명령, 색}  - 프롬프트는 stdin으로 전�
 }
 AGENTS = {}
 lock, rooms, busy = threading.Lock(), {}, {}    # rooms: 이름 -> {dir, msgs}, busy: (방, AI) -> {시작 시각, 마지막 출력}
-RESERVED = ("나", "모두", "토론", "작업", "그만", "진행")
+RESERVED = ("나", "모두", "토론", "작업", "그만", "진행", "기억", "잊어")
 PALETTE = ["#8e44ad", "#c0392b", "#16a085", "#d35400", "#2c3e50", "#7f8c8d", "#b7950b", "#1f618d"]
 jobs = {}                                          # 방 -> 중지 신호 (토론·작업 진행 중인 방)
 SETTINGS_FILE = os.path.join(BASE, "settings.json")
@@ -69,17 +69,36 @@ KNOWN = {  # 알려진 CLI: 설치 패키지, 로그인 명령, 안내, 모델 �
                "deny": ["--disallowedTools", "Bash(rm -rf:*)", "Bash(rm -fr:*)", "Bash(rmdir /s:*)", "Bash(del /s:*)",
                         "Bash(Remove-Item -Recurse:*)", "Bash(format:*)", "Bash(git push --force:*)", "Bash(git push -f:*)",
                         "Bash(git reset --hard:*)", "Bash(git clean -fd:*)"],
-               "models": ["opus", "sonnet", "haiku", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]},
+               "models": [["opus", "Opus (최신)"], ["sonnet", "Sonnet (최신)"], ["haiku", "Haiku (최신)"],
+                          ["claude-opus-5-5", "Opus 5.5"], ["claude-sonnet-5-5", "Sonnet 5.5"],
+                          ["claude-haiku-5-5", "Haiku 5.5"], ["claude-fable-5-2", "Fable 5.2"]]},
     "codex":  {"cmd": "codex exec --skip-git-repo-check -", "pkg": "@openai/codex", "login": ["login"], "tip": " 열린 창이 브라우저 로그인을 엽니다.",
                "model": "-m", "adddir": "--add-dir", "key": "OPENAI_API_KEY",
                "perm": {"read": ["-s", "read-only"], "edit": ["-s", "workspace-write"], "full": ["-s", "danger-full-access"]},
-               "models": ["gpt-6.3-astra", "gpt-6.2-sol"]},
+               "models": [["gpt-6.3-astra", "GPT 6.3 Astra"], ["gpt-6.2-sol", "GPT 6.2 Sol"]]},
     "gemini": {"cmd": "gemini", "pkg": "@google/gemini-cli", "login": [], "tip": " 열린 창에서 /auth → 로그인 방식 선택 → /quit.",
                "model": "-m", "adddir": "--include-directories", "key": "GEMINI_API_KEY", "models": [],
                "perm": {"edit": ["--approval-mode", "auto_edit"], "full": ["--approval-mode", "yolo"]}},
 }
 NONE = {"pkg": "", "login": [], "tip": "", "model": "", "adddir": "", "perm": {}, "key": "", "models": [], "deny": []}
 PERMS = {"read": "읽기 전용", "edit": "파일 수정", "full": "전체 권한(실행·빌드·설치)"}
+
+
+def normalize_model(cmd, text):
+    """사람이 쓰는 모델 이름(Opus 5.5, GPT 6.3 Astra)을 CLI가 받는 ID로 바꾼다"""
+    t = text.strip()
+    if not t:
+        return ""
+    base = base_name(cmd)
+    for mid, label in KNOWN.get(base, NONE)["models"]:
+        if t.lower() in (mid.lower(), label.lower()):
+            return mid
+    t = re.sub(r"\s+", "-", t.lower())
+    if base == "claude":
+        t = t.replace(".", "-")
+        if re.fullmatch(r"(opus|sonnet|haiku|fable|mythos)-\d+(-\d+)?", t):
+            t = "claude-" + t
+    return t
 
 
 def perm_of(agent):
@@ -119,14 +138,14 @@ def known(agent):
     return KNOWN.get(base_name(agent["cmd"]), NONE)
 
 
-def build_args(agent, dirs=()):
+def build_args(agent, dirs=(), more=()):
     """등록된 명령 + 모델 옵션 + 권한 옵션 + 추가로 접근할 폴더"""
     args, k = split_cmd(agent["cmd"]), known(agent)
     extra = ([k["model"], agent["model"]] if agent.get("model") and k["model"] else []) + k["perm"].get(perm_of(agent), []) + k.get("deny", [])
     for d in dirs if k["adddir"] else ():
         extra += [k["adddir"], d]
     pos = args.index("exec") + 1 if "exec" in args[:3] else 1
-    return args[:pos] + extra + args[pos:]
+    return args[:pos] + extra + list(more) + args[pos:]
 
 
 def noise(line):
@@ -151,9 +170,9 @@ def kill_tree(p):
 CANCELLED, TIMED_OUT = "(사용자 취소)", "(시간 초과)"
 
 
-def run_cli(agent, prompt, cwd, timeout=1800, on_line=None, dirs=(), cancel=None):
+def run_cli(agent, prompt, cwd, timeout=1800, on_line=None, dirs=(), cancel=None, more=()):
     """(답변 텍스트, 정상 여부). on_line: 출력 한 줄마다 호출, cancel(): True면 프로세스 트리를 즉시 종료"""
-    args = build_args(agent, dirs)
+    args = build_args(agent, dirs, more)
     exe = find_exe(agent["cmd"])
     if not exe:
         return f"({args[0] if args else agent['cmd']} 명령을 찾을 수 없음)", False
@@ -323,9 +342,10 @@ def apply_fix(name, action):
 PY_MODS = {"pptx": "python-pptx", "docx": "python-docx", "openpyxl": "openpyxl", "matplotlib": "matplotlib",
            "PIL": "pillow", "reportlab": "reportlab", "pypdf": "pypdf", "win32com": "pywin32"}
 WINGET = {"python": "Python.Python.3.12", "git": "Git.Git", "node": "OpenJS.NodeJS.LTS", "xelatex": "MiKTeX.MiKTeX",
-          "pandoc": "JohnMacFarlane.Pandoc", "soffice": "TheDocumentFoundation.LibreOffice"}
+          "pandoc": "JohnMacFarlane.Pandoc", "soffice": "TheDocumentFoundation.LibreOffice", "ffmpeg": "Gyan.FFmpeg"}
 TOOL_NAMES = {"python": "Python (코드 실행·문서 생성)", "git": "Git", "node": "Node.js (CLI 설치)",
-              "xelatex": "LaTeX (MiKTeX)", "pandoc": "Pandoc (문서 변환)", "soffice": "LibreOffice (PPT·DOCX→PDF)"}
+              "xelatex": "LaTeX (MiKTeX)", "pandoc": "Pandoc (문서 변환)", "soffice": "LibreOffice (PPT·DOCX→PDF)",
+              "ffmpeg": "ffmpeg (영상 편집)"}
 
 
 def which_tool(t):
@@ -410,6 +430,487 @@ def list_files(root, limit=300, skip_top=()):
 def safe_path(root, rel):
     full = os.path.realpath(os.path.join(root, rel))
     return full if os.path.commonpath([full, os.path.realpath(root)]) == os.path.realpath(root) else None
+
+
+# ======================= 확장: MCP · 스킬 · 플러그인 =======================
+EXT_FILE = os.path.join(BASE, "extensions.json")
+SKILLS_DIR, PLUGINS_DIR, STAGE_DIR = (os.path.join(BASE, d) for d in ("skills", "plugins", "ext_upload"))
+EXT = {"mcp": {}, "skills": {}, "plugins": {}}
+MCP_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
+
+
+def save_ext():
+    save_json(EXT_FILE, EXT)
+
+
+def for_agent(item, name):
+    return item.get("agents", "all") == "all" or name in item.get("agents", [])
+
+
+def parse_front(text):
+    """SKILL.md 앞머리(---)에서 name·description"""
+    m = re.match(r"^---\s*\n(.*?)\n---", text, re.S)
+    meta = {}
+    for line in (m.group(1).splitlines() if m else []):
+        k, _, v = line.partition(":")
+        if k.strip() in ("name", "description"):
+            meta[k.strip()] = v.strip().strip("\"'")
+    return meta
+
+
+def add_mcp(name, spec, plugin="", agents="all"):
+    name = re.sub(r"[^A-Za-z0-9_-]", "-", name)[:40].strip("-") or "mcp"
+    if spec.get("url") or spec.get("httpUrl") or spec.get("serverUrl"):
+        item = {"type": "http", "url": spec.get("url") or spec.get("httpUrl") or spec.get("serverUrl"),
+                "headers": spec.get("headers") or spec.get("http_headers") or {}}
+    elif spec.get("command"):
+        item = {"type": "stdio", "command": spec["command"], "args": [str(a) for a in spec.get("args", [])],
+                "env": {str(k): str(v) for k, v in (spec.get("env") or {}).items()}}
+    else:
+        return None
+    item.update(plugin=plugin, agents=agents)
+    EXT["mcp"][name] = item
+    return name
+
+
+def add_skill_dir(src, plugin="", agents="all", name=None):
+    """SKILL.md가 든 폴더를 스킬로 등록 (플러그인 것은 그 자리에서, 아니면 skills/로 복사)"""
+    sk = os.path.join(src, "SKILL.md")
+    if not os.path.isfile(sk):
+        return None
+    meta = parse_front(open(sk, encoding="utf-8", errors="replace").read())
+    name = re.sub(r"[^\w가-힣-]", "-", name or meta.get("name") or os.path.basename(src.rstrip("/\\")))[:60]
+    if name in EXT["skills"] and EXT["skills"][name].get("plugin") != plugin:
+        name = f"{plugin or 'skill'}-{name}"[:60]
+    path = src
+    if not plugin:
+        path = os.path.join(SKILLS_DIR, name)
+        if os.path.realpath(src) != os.path.realpath(path):
+            shutil.rmtree(path, ignore_errors=True)
+            shutil.copytree(src, path)
+    EXT["skills"][name] = {"description": meta.get("description", "")[:300], "path": path, "plugin": plugin, "agents": agents}
+    return name
+
+
+def write_skill(name, description, body, folder=None):
+    folder = folder or os.path.join(SKILLS_DIR, re.sub(r"[^\w가-힣-]", "-", name)[:60])
+    os.makedirs(folder, exist_ok=True)
+    write_atomic(os.path.join(folder, "SKILL.md"),
+                 f"---\nname: {name}\ndescription: {description.replace(chr(10), ' ')}\n---\n\n{body.strip()}\n")
+    return folder
+
+
+def import_tree(root, plugin_name=""):
+    """폴더 안의 스킬·명령·MCP·Gemini 확장을 찾아 등록. 마켓플레이스면 안의 플러그인을 모두."""
+    got = {"skills": [], "mcp": []}
+    sub = lambda s: s.replace("${CLAUDE_PLUGIN_ROOT}", root).replace("${extensionPath}", root).replace("${workspacePath}", root)
+    mk = os.path.join(root, ".claude-plugin", "marketplace.json")
+    if os.path.isfile(mk):
+        for p in load_json(mk, {}).get("plugins", []):
+            src = p.get("source")
+            if isinstance(src, str) and not src.startswith(("http", "git")):
+                r = import_tree(os.path.normpath(os.path.join(root, src)), plugin_name)
+                got["skills"] += r["skills"]
+                got["mcp"] += r["mcp"]
+            for sp in p.get("skills", []) if isinstance(p.get("skills"), list) else []:
+                n = add_skill_dir(os.path.normpath(os.path.join(root, sp)), plugin_name)
+                if n:
+                    got["skills"].append(n)
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d not in SKIP_DIRS and d != ".git"]
+        if dp[len(root):].count(os.sep) > 4:
+            continue
+        if "SKILL.md" in fns:
+            n = add_skill_dir(dp, plugin_name)
+            if n and n not in got["skills"]:
+                got["skills"].append(n)
+        if os.path.basename(dp) == "commands":          # Claude 플러그인 명령 → 스킬로
+            for fn in fns:
+                if fn.endswith(".md"):
+                    text = open(os.path.join(dp, fn), encoding="utf-8", errors="replace").read()
+                    meta = parse_front(text)
+                    cname = f"{plugin_name or 'cmd'}-{fn[:-3]}"
+                    folder = write_skill(cname, meta.get("description") or f"/{fn[:-3]} 명령", re.sub(r"^---.*?---", "", text, flags=re.S),
+                                         os.path.join(root, "_ai_room_skills", fn[:-3]))
+                    n = add_skill_dir(folder, plugin_name, name=cname)
+                    if n:
+                        got["skills"].append(n)
+    for fn in (".mcp.json", "mcp.json", os.path.join(".claude-plugin", "plugin.json"), "gemini-extension.json"):
+        f = os.path.join(root, fn)
+        if os.path.isfile(f):
+            data = load_json(f, {})
+            servers = data.get("mcpServers", {}) if "mcpServers" in data or fn.endswith("plugin.json") or fn.startswith("gemini") else data
+            for k, v in (servers or {}).items():
+                if isinstance(v, dict):
+                    v = json.loads(sub(json.dumps(v)))
+                    n = add_mcp(k, v, plugin_name)
+                    if n:
+                        got["mcp"].append(n)
+            if fn == "gemini-extension.json":
+                ctx = os.path.join(root, data.get("contextFileName", "GEMINI.md"))
+                if os.path.isfile(ctx):
+                    folder = write_skill(f"{plugin_name or data.get('name', 'ext')}-지침", data.get("description", "Gemini 확장 지침"),
+                                         open(ctx, encoding="utf-8", errors="replace").read(), os.path.join(root, "_ai_room_skills", "context"))
+                    n = add_skill_dir(folder, plugin_name)
+                    if n:
+                        got["skills"].append(n)
+    return got
+
+
+def install_plugin(name, folder, source):
+    name = re.sub(r"[^\w가-힣-]", "-", name)[:40] or "plugin"
+    remove_plugin(name, keep_files=True)
+    got = import_tree(folder, name)
+    EXT["plugins"][name] = {"source": source, "path": folder, "skills": got["skills"], "mcp": got["mcp"]}
+    save_ext()
+    return name, got
+
+
+def remove_plugin(name, keep_files=False):
+    p = EXT["plugins"].pop(name, None)
+    for k in ("skills", "mcp"):
+        for n in [n for n, v in EXT[k].items() if v.get("plugin") == name]:
+            EXT[k].pop(n)
+    if p and not keep_files and p["path"].startswith(PLUGINS_DIR):
+        shutil.rmtree(p["path"], ignore_errors=True)
+
+
+def import_local():
+    """이 PC의 claude·codex·gemini 설정에 이미 있는 MCP와 Claude 스킬을 가져온다"""
+    got, home = [], os.path.expanduser("~")
+    sources = [(load_json(os.path.join(home, ".claude.json"), {}).get("mcpServers", {}), "claude"),
+               (load_json(os.path.join(home, ".gemini", "settings.json"), {}).get("mcpServers", {}), "gemini")]
+    try:
+        import tomllib
+        cfg = os.path.join(os.environ.get("CODEX_HOME") or os.path.join(home, ".codex"), "config.toml")
+        if os.path.isfile(cfg):
+            sources.append((tomllib.load(open(cfg, "rb")).get("mcp_servers", {}), "codex"))
+    except (ImportError, ValueError):
+        pass
+    for servers, src in sources:
+        for k, v in (servers or {}).items():
+            if isinstance(v, dict) and re.sub(r"[^A-Za-z0-9_-]", "-", k) not in EXT["mcp"]:
+                n = add_mcp(k, v)
+                if n:
+                    got.append(f"MCP {n} ({src})")
+    sk = os.path.join(home, ".claude", "skills")
+    for d in sorted(os.listdir(sk)) if os.path.isdir(sk) else []:
+        if d not in EXT["skills"] and os.path.isfile(os.path.join(sk, d, "SKILL.md")):
+            meta = parse_front(open(os.path.join(sk, d, "SKILL.md"), encoding="utf-8", errors="replace").read())
+            EXT["skills"][d] = {"description": meta.get("description", "")[:300], "path": os.path.join(sk, d), "plugin": "", "agents": "all"}
+            got.append(f"스킬 {d}")
+    save_ext()
+    return got
+
+
+def win_cmd(command, args):
+    """Windows에서 npx·uvx 같은 .cmd는 cmd /c 로 감싸야 MCP가 뜬다"""
+    if os.name == "nt":
+        exe = shutil.which(command) or ""
+        if exe.lower().endswith((".cmd", ".bat")):
+            return "cmd", ["/c", command] + args
+    return command, args
+
+
+def toml_val(v):
+    if isinstance(v, dict):
+        return "{" + ", ".join(f"{json.dumps(k)} = {toml_val(x)}" for k, x in v.items()) + "}"
+    return json.dumps(v, ensure_ascii=False)
+
+
+def ext_args(name, ws):
+    """이 AI에 켜진 MCP·스킬을 작업 공간에 넣고, CLI에 줄 추가 인자를 돌려준다 (전역 설정은 건드리지 않음)"""
+    agent = AGENTS[name]
+    base = base_name(agent["cmd"])
+    servers = {n: s for n, s in EXT["mcp"].items() if for_agent(s, name)}
+    skills = {n: s for n, s in EXT["skills"].items() if for_agent(s, name) and os.path.isfile(os.path.join(s["path"], "SKILL.md"))}
+    for sd in (os.path.join(ws, ".claude", "skills"), os.path.join(ws, ".codex", "skills"), os.path.join(ws, ".gemini", "skills")):
+        if os.path.isdir(sd):
+            for d in os.listdir(sd):
+                if d not in skills and os.path.exists(os.path.join(sd, d, ".ai_room")):
+                    shutil.rmtree(os.path.join(sd, d), ignore_errors=True)
+        if skills and base in ("claude", "codex", "gemini") and sd.split(os.sep)[-2] == "." + base:
+            for n, s in skills.items():
+                dst = os.path.join(sd, n)
+                src_m = os.path.getmtime(os.path.join(s["path"], "SKILL.md"))
+                mark = os.path.join(dst, ".ai_room")
+                if not os.path.exists(mark) or os.path.getmtime(mark) < src_m:
+                    shutil.rmtree(dst, ignore_errors=True)
+                    shutil.copytree(s["path"], dst, ignore=shutil.ignore_patterns(".git", "node_modules"))
+                    open(mark, "w").close()
+    if not servers:
+        return []
+    if base == "claude":
+        conf = {}
+        for n, s in servers.items():
+            if s["type"] == "http":
+                conf[n] = {"type": "http", "url": s["url"], **({"headers": s["headers"]} if s.get("headers") else {})}
+            else:
+                c, a = win_cmd(s["command"], s["args"])
+                conf[n] = {"command": c, "args": a, "env": s.get("env", {})}
+        f = os.path.join(ws, ".ai_room", "mcp.json")
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        save_json(f, {"mcpServers": conf})
+        return ["--mcp-config", f, "--allowedTools"] + [f"mcp__{n}" for n in servers]
+    if base == "codex":
+        out = []
+        for n, s in servers.items():
+            if s["type"] == "http":
+                out += ["-c", f"mcp_servers.{n}.url={toml_val(s['url'])}"]
+            else:
+                c, a = win_cmd(s["command"], s["args"])
+                out += ["-c", f"mcp_servers.{n}.command={toml_val(c)}", "-c", f"mcp_servers.{n}.args={toml_val(a)}"]
+                if s.get("env"):
+                    out += ["-c", f"mcp_servers.{n}.env={toml_val(s['env'])}"]
+        return out
+    if base == "gemini":
+        f = os.path.join(ws, ".gemini", "settings.json")
+        cfg = load_json(f, {})
+        cfg["mcpServers"] = {n: ({"httpUrl": s["url"], **({"headers": s["headers"]} if s.get("headers") else {})} if s["type"] == "http"
+                                 else {"command": win_cmd(s["command"], s["args"])[0], "args": win_cmd(s["command"], s["args"])[1],
+                                       "env": s.get("env", {})}) for n, s in servers.items()}
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        save_json(f, cfg)
+        return ["--allowed-mcp-server-names"] + list(servers)
+    return []
+
+
+def ext_rules(name):
+    """프롬프트 1계층에 들어갈 확장 안내 (모든 CLI가 파일을 읽어 스킬을 따를 수 있게)"""
+    skills = [(n, s) for n, s in EXT["skills"].items() if for_agent(s, name)]
+    mcp = [n for n, s in EXT["mcp"].items() if for_agent(s, name)]
+    lines = []
+    if skills:
+        lines.append("- 쓸 수 있는 스킬 (관련된 일이면 먼저 SKILL.md를 읽고 그대로 따르라):")
+        lines += [f"  · {n}: {s['description'][:120]} → {os.path.join(s['path'], 'SKILL.md')}" for n, s in skills[:40]]
+    if mcp:
+        lines.append(f"- 연결된 MCP 도구 서버: {', '.join(mcp)} (필요하면 그 도구를 직접 써라)")
+    return lines
+
+
+# ---- 추천 확장: 브라우저·유튜브·영상 편집·비서 ----
+PRESET_SKILLS = {
+    "브라우저-사용": ("웹사이트를 열어 읽고, 클릭·입력·로그인 유지 상태로 작업할 때",
+                  """# 브라우저 사용
+- 'browser' MCP(Playwright) 도구로 페이지를 연다: browser_navigate → browser_snapshot으로 화면 구조를 읽고 → browser_click / browser_type 으로 조작.
+- 로그인은 사용자가 처음 한 번 열린 브라우저 창에서 직접 한다. 이후에는 로그인 상태가 유지된다(프로필 폴더 공유).
+- 비밀번호·인증 코드는 절대 대신 입력하지 말고 사용자에게 창에서 직접 입력해 달라고 보고하라.
+- 결제·송금·삭제·게시처럼 되돌리기 어려운 버튼은 누르기 전에 무엇을 누를지 보고하고 사용자 확인을 받아라.
+- 작업 결과는 스크린샷(browser_take_screenshot)을 작업 공간에 저장해 파일 이름으로 보고하라."""),
+    "영상-편집": ("영상 자르기·합치기·자막·BGM·쇼츠(9:16) 변환·썸네일 추출 등 영상 편집",
+              """# 영상 편집 (ffmpeg)
+- 먼저 `ffmpeg -version`으로 설치를 확인한다. 없으면 '[파일·도구]에서 ffmpeg 설치가 필요'하다고 보고.
+- 원본은 절대 덮어쓰지 말고 결과는 작업 공간에 새 파일로 저장한다.
+- 자주 쓰는 명령:
+  - 자르기: ffmpeg -ss 00:00:05 -to 00:00:20 -i in.mp4 -c:v libx264 -c:a aac out.mp4
+  - 합치기: list.txt(file 'a.mp4' 줄들) 만든 뒤 ffmpeg -f concat -safe 0 -i list.txt -c copy out.mp4
+  - 쇼츠 9:16: ffmpeg -i in.mp4 -vf "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920" -c:a copy shorts.mp4
+  - 자막 입히기: ffmpeg -i in.mp4 -vf "subtitles=sub.srt:force_style='FontName=Malgun Gothic,FontSize=14'" out.mp4
+  - BGM 섞기: ffmpeg -i in.mp4 -i bgm.mp3 -filter_complex "[1:a]volume=0.15[b];[0:a][b]amix=inputs=2:duration=first" -c:v copy out.mp4
+  - 썸네일: ffmpeg -ss 00:00:03 -i in.mp4 -frames:v 1 thumb.jpg
+- 만든 뒤 ffprobe로 길이·해상도를 확인해 보고하라. 자막(.srt)이 필요하면 직접 작성한다."""),
+    "유튜브-업로드": ("유튜브(YouTube Studio)에 영상 올리기·제목·설명·태그·썸네일·공개 설정",
+                "# 유튜브 업로드 (브라우저로 YouTube Studio 사용)\n"
+                "- 'browser' MCP로 https://studio.youtube.com 을 연다. 로그인 안 돼 있으면 사용자에게 열린 창에서 로그인해 달라고 보고하고 멈춘다.\n"
+                "- 만들기(업로드) → 파일 선택에 작업 공간의 영상 경로를 넣는다 (browser_file_upload).\n"
+                "- 제목·설명·태그·썸네일을 채운다. '아동용 아님'을 고른다(사용자가 달리 말하지 않으면).\n"
+                "- 공개 범위는 사용자가 '공개'라고 분명히 말하지 않았으면 **비공개**로 둔다. 예약을 요청받으면 그 시각으로 예약.\n"
+                "- 업로드가 끝나면 영상 링크와 설정한 내용을 보고하고, 화면 스크린샷을 작업 공간에 저장한다.\n"
+                "- 저작권 확인 경고가 뜨면 그대로 보고한다."),
+    "비서-업무": ("메일·일정·문서 정리, 회의록, 할 일 관리, 자료 조사 등 비서 업무",
+              "# 비서 업무\n"
+              "- 연결된 MCP(메일·캘린더·노션 등)가 있으면 그 도구를 쓰고, 없으면 'browser' MCP로 웹(Gmail·네이버 메일·구글 캘린더 등)에서 한다.\n"
+              "- 메일·메시지는 기본적으로 **초안만** 만들고, 보낼 내용을 보고해 사용자 확인 후 보낸다(사용자가 바로 보내라고 했으면 보냄).\n"
+              "- 일정은 날짜·시간·장소를 다시 확인해 등록하고, 등록 결과를 보고한다.\n"
+              "- 할 일·결정 사항은 프로젝트 메모리에 남길 가치가 있으면 '[기억] 내용' 줄로 적는다.\n"
+              "- 조사 결과는 출처 링크와 함께 작업 공간에 .md 또는 .docx로 저장한다."),
+}
+
+
+def install_presets():
+    prof = os.path.join(BASE, "browser_profile")
+    add_mcp("browser", {"command": "npx", "args": ["-y", "@playwright/mcp@latest", "--user-data-dir", prof]})
+    for n, (desc, body) in PRESET_SKILLS.items():
+        add_skill_dir(write_skill(n, desc, body))
+    save_ext()
+    return ["MCP browser (Playwright, 로그인 유지 프로필)"] + [f"스킬 {n}" for n in PRESET_SKILLS]
+
+
+# ======================= 프로젝트 메모리 · 노하우 =======================
+GLOBAL_MEM = os.path.join(BASE, "global_memory.md")
+
+
+def mem_paths(room):
+    d = os.path.join(rooms[room]["dir"], "메모리")
+    return os.path.join(d, "memory.md"), os.path.join(d, "노하우.md")
+
+
+def mem_add(path, line, who):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    old = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    if line.strip() and line.strip() not in old:
+        write_atomic(path, old + f"- {line.strip()}  ({time.strftime('%Y-%m-%d')}, {who})\n")
+        return True
+    return False
+
+
+def mem_forget(room, word):
+    n = 0
+    for path in (*mem_paths(room), GLOBAL_MEM):
+        if os.path.exists(path):
+            lines = open(path, encoding="utf-8").read().splitlines(True)
+            keep = [l for l in lines if word not in l]
+            n += len(lines) - len(keep)
+            write_atomic(path, "".join(keep))
+    return n
+
+
+def tail(path, n):
+    t = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    return t[-n:]
+
+
+def mem_rules(room):
+    mem, know = mem_paths(room)
+    parts = []
+    for title, text in (("사용자 공통 메모리", tail(GLOBAL_MEM, 2000)), ("이 프로젝트 메모리", tail(mem, 4000)),
+                        ("이 프로젝트 노하우 (지난 작업에서 배운 점)", tail(know, 3000))):
+        if text.strip():
+            parts.append(f"- {title}:\n" + "\n".join("  " + l for l in text.strip().splitlines()))
+    parts.append("- 오래 기억할 사실·결정·사용자 선호가 생기면 답 마지막에 '[기억] 내용' 한 줄로 적어라 (프로젝트 메모리에 저장됨).")
+    return parts
+
+
+MEM_TAG = re.compile(r"^\s*\[기억\]\s*(.+)$", re.M)
+
+
+def capture_memory(room, who, text):
+    mem, _ = mem_paths(room)
+    saved = [m for m in MEM_TAG.findall(text) if mem_add(mem, m, who)]
+    if saved:
+        add(room, "진행", f"메모리에 저장 ({who}): " + " / ".join(s[:60] for s in saved))
+
+
+def unpack_stage(batch):
+    """올린 파일 묶음 → 폴더. zip·.skill 하나면 풀어서."""
+    d = os.path.join(STAGE_DIR, batch)
+    files = [os.path.join(dp, f) for dp, _, fs in os.walk(d) for f in fs]
+    if len(files) == 1 and files[0].lower().endswith((".zip", ".skill")):
+        import zipfile
+        out = os.path.join(d, "_unzipped")
+        with zipfile.ZipFile(files[0]) as z:
+            for zi in z.infolist():
+                target = os.path.realpath(os.path.join(out, zi.filename))
+                if os.path.commonpath([target, os.path.realpath(out)]) == os.path.realpath(out):
+                    z.extract(zi, out)
+        return out
+    subs = [x for x in os.listdir(d)] if os.path.isdir(d) else []
+    return os.path.join(d, subs[0]) if len(subs) == 1 and os.path.isdir(os.path.join(d, subs[0])) else d
+
+
+def ext_post(path, b):
+    """확장·메모리 저장 요청 처리 → {"msg": ...} 또는 {"error": ...}"""
+    try:
+        if path == "/ext/mcp":
+            name, line, envtxt = b.get("name", "").strip(), b.get("line", "").strip(), b.get("env", "")
+            if not MCP_NAME.fullmatch(name):
+                return {"error": "MCP 이름은 영문·숫자·-·_ 만 (예: notion, browser)"}
+            env = dict(l.split("=", 1) for l in envtxt.splitlines() if "=" in l)
+            env = {k.strip(): v.strip() for k, v in env.items()}
+            if line.startswith(("http://", "https://")):
+                spec = {"url": line, "headers": env}
+            else:
+                args = split_cmd(line)
+                if not args:
+                    return {"error": "실행 명령이나 URL을 넣으세요"}
+                spec = {"command": args[0], "args": args[1:], "env": {**EXT["mcp"].get(name, {}).get("env", {}), **env}}
+            add_mcp(name, spec, agents=b.get("agents", "all"))
+            save_ext()
+            return {"msg": f"MCP '{name}' 등록"}
+        if path == "/ext/mcp_json":
+            data = json.loads(b.get("json", "") or "{}")
+            servers = data.get("mcpServers", data.get("mcp_servers", data)) if isinstance(data, dict) else {}
+            got = [n for k, v in servers.items() if isinstance(v, dict) for n in [add_mcp(k, v)] if n]
+            save_ext()
+            return {"msg": f"MCP {len(got)}개 등록: {', '.join(got)}" if got else "JSON에서 MCP 서버를 찾지 못했습니다"}
+        if path == "/ext/local":
+            got = import_local()
+            return {"msg": ("가져왔습니다: " + ", ".join(got)) if got else "새로 가져올 MCP·스킬이 없습니다"}
+        if path == "/ext/presets":
+            return {"msg": "설치했습니다: " + ", ".join(install_presets()) +
+                           ".\n처음 브라우저를 쓸 때 열리는 창에서 유튜브·메일 등에 한 번 로그인해 두세요. 영상 편집에는 [파일·도구]의 ffmpeg가 필요합니다."}
+        if path == "/ext/skill":
+            name, desc, body = b.get("name", "").strip(), b.get("description", "").strip(), b.get("body", "")
+            if not name or not desc or not body.strip():
+                return {"error": "이름·설명(언제 쓰는지)·내용을 모두 넣으세요"}
+            n = add_skill_dir(write_skill(name, desc, body), agents=b.get("agents", "all"))
+            save_ext()
+            return {"msg": f"스킬 '{n}' 저장"}
+        if path == "/ext/install":
+            kind, url, batch = b.get("kind", "plugin"), b.get("url", "").strip(), b.get("batch", "")
+            if url:
+                if re.fullmatch(r"[\w.-]+/[\w.-]+", url):
+                    url = f"https://github.com/{url}"
+                if not re.match(r"(https://|git@)", url):
+                    return {"error": "https:// Git 주소나 '계정/저장소' 형식으로 넣으세요"}
+                git = which_tool("git")
+                if not git:
+                    return {"error": "Git이 없습니다. [파일·도구]에서 Git을 설치하세요"}
+                name = re.sub(r"\.git$", "", url.rstrip("/").split("/")[-1])
+                dest = os.path.join(PLUGINS_DIR, name)
+                shutil.rmtree(dest, ignore_errors=True)
+                r = subprocess.run([git, "clone", "--depth", "1", url, dest], capture_output=True, text=True, timeout=300)
+                if r.returncode:
+                    return {"error": "내려받기 실패: " + (r.stderr.strip().splitlines() or ["?"])[-1]}
+                folder, source = dest, url
+            elif batch:
+                folder = unpack_stage(re.sub(r"[^0-9A-Za-z_]", "", batch))
+                name, source = (b.get("name") or os.path.basename(folder.rstrip("/\\")) or "upload"), "올린 파일"
+                if kind == "plugin":
+                    dest = os.path.join(PLUGINS_DIR, re.sub(r"[^\w가-힣-]", "-", name)[:40])
+                    shutil.rmtree(dest, ignore_errors=True)
+                    shutil.copytree(folder, dest)
+                    folder = dest
+            else:
+                return {"error": "Git 주소를 넣거나 파일·폴더를 올리세요"}
+            if kind == "skill":
+                got = import_tree(folder, "")
+                save_ext()
+                if batch:
+                    shutil.rmtree(os.path.join(STAGE_DIR, batch), ignore_errors=True)
+                return {"msg": f"스킬 {len(got['skills'])}개 등록: {', '.join(got['skills'])}" if got["skills"] else "SKILL.md가 든 폴더를 찾지 못했습니다"}
+            n, got = install_plugin(name, folder, source)
+            if batch:
+                shutil.rmtree(os.path.join(STAGE_DIR, batch), ignore_errors=True)
+            return {"msg": f"플러그인 '{n}' 설치: 스킬 {len(got['skills'])}개, MCP {len(got['mcp'])}개" +
+                           ("" if got["skills"] or got["mcp"] else " (가져올 스킬·MCP를 찾지 못했습니다)")}
+        if path == "/ext/delete":
+            kind, name = b.get("kind"), b.get("name", "")
+            if kind == "plugins":
+                remove_plugin(name)
+            elif kind in ("mcp", "skills") and name in EXT[kind]:
+                item = EXT[kind].pop(name)
+                if kind == "skills" and item["path"].startswith(SKILLS_DIR):
+                    shutil.rmtree(item["path"], ignore_errors=True)
+            save_ext()
+            return {"msg": "삭제했습니다"}
+        if path == "/ext/agents":
+            kind, name, ags = b.get("kind"), b.get("name", ""), b.get("agents", "all")
+            if kind in ("mcp", "skills") and name in EXT[kind]:
+                EXT[kind][name]["agents"] = ags if ags == "all" else [a for a in ags if a in AGENTS]
+                save_ext()
+            return {"msg": "적용 대상 변경"}
+        if path == "/memory":
+            room, which, text = b.get("room", ""), b.get("which", ""), b.get("text", "")
+            if room not in rooms or which not in ("project", "knowhow", "global"):
+                return {"error": "잘못된 요청"}
+            f = {"project": mem_paths(room)[0], "knowhow": mem_paths(room)[1], "global": GLOBAL_MEM}[which]
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            write_atomic(f, text if text.endswith("\n") or not text else text + "\n")
+            return {"msg": "저장했습니다"}
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        return {"error": f"처리 실패: {e}"}
+    return {"error": "알 수 없는 요청"}
 
 
 def mentions(text):
@@ -528,10 +1029,10 @@ def classify(out):
     return "other", first.strip()[:100]
 
 
-def run_retry(agent, prompt, cwd, on_line=None, dirs=(), timeout=1800, tries=3, cancel=None):
+def run_retry(agent, prompt, cwd, on_line=None, dirs=(), timeout=1800, tries=3, cancel=None, more=()):
     """일시적 연결 오류만 재시도(5초·15초 뒤). 인증·모델 오류·취소는 바로 끝."""
     for i in range(tries):
-        out, ok = run_cli(agent, prompt, cwd, timeout=timeout, on_line=on_line, dirs=dirs, cancel=cancel)
+        out, ok = run_cli(agent, prompt, cwd, timeout=timeout, on_line=on_line, dirs=dirs, cancel=cancel, more=more)
         if ok or classify(out)[0] != "temp" or i == tries - 1:
             return out, ok
         if on_line:
@@ -640,7 +1141,7 @@ def rules_of(room, name):
         "- 되돌릴 수 없는 명령 금지: 폴더 통째 삭제(rm -rf, rmdir /s, Remove-Item -Recurse), 디스크 포맷, git push --force, git reset --hard, 시스템 설정 변경.",
         f"- 권한: {PERMS[perm_of(AGENTS[name])]}. 권한이 부족해서 못 하는 일은 무엇이 필요한지 보고하라.",
         "- 사용자가 첨부한 파일은 (첨부: 경로)로 표시된다. 필요하면 그 파일을 직접 열어 보라.",
-    ])
+    ] + ext_rules(name) + mem_rules(room))
 
 
 def agent_ws(room, name):
@@ -694,7 +1195,7 @@ def speak(room, name, task, strip=None, info=None, post=True):
             # 공용 폴더 쓰기 범위는 담당에게만 연다 (codex는 샌드박스로 실제 차단, 나머지는 규칙으로 제한)
             dirs = [proj] if (owner_of(room) == name or base_name(agent["cmd"]) != "codex") else []
             before = snapshot([ws, proj])
-            out, ok = run_retry(agent, prompt, ws, dirs=dirs, cancel=cancel,
+            out, ok = run_retry(agent, prompt, ws, dirs=dirs, cancel=cancel, more=ext_args(name, ws),
                                 on_line=lambda l: busy.get(key, {}).update(last=l[:140]))
             after = snapshot([ws, proj])
             info["changed"] = sorted(os.path.relpath(p, proj).replace("\\", "/") for p, t in after.items()
@@ -712,6 +1213,7 @@ def speak(room, name, task, strip=None, info=None, post=True):
         HEALTH[name] = (now(), True, "")
         if post:
             add(room, name, strip(out) if strip else out)
+            capture_memory(room, name, out)
         return out
     finally:
         busy.pop(key, None)
@@ -727,7 +1229,8 @@ def run_agent(room, name, hops):
 def save_summary(room, who, kind, title, members, extra=""):
     out = speak(room, who,
                 f"지금까지의 {kind}을(를) 아래 형식의 마크다운으로 요약하라. 다른 말은 쓰지 마라.\n"
-                "## 결론\n## 미합의 사항 (사용자가 결정할 것)\n## 담당자\n## 다음 행동")
+                "## 결론\n## 미합의 사항 (사용자가 결정할 것)\n## 담당자\n## 다음 행동\n"
+                "## 배운 점 (다음 작업에 쓸 노하우: 잘 된 방법, 막혔던 점과 해결, 피할 것 — 한 줄씩)")
     if not out:
         return add(room, "진행", f"{kind} 요약을 만들지 못했습니다 ({who} 응답 실패)")
     folder = os.path.join(rooms[room]["dir"], "회의록")
@@ -737,6 +1240,12 @@ def save_summary(room, who, kind, title, members, extra=""):
                  f"# {kind} 요약 — {title}\n\n- 일시: {time.strftime('%Y-%m-%d %H:%M')}\n- 방: {room}\n"
                  f"- 참여: {', '.join(members)}\n\n{out}\n" + (f"\n{extra}\n" if extra else ""))
     add(room, "진행", f"요약 저장: 회의록/{fname}")
+    m = re.search(r"##\s*배운 점[^\n]*\n(.*?)(?=\n##\s|\Z)", out, re.S)
+    lessons = [re.sub(r"^\s*[-*•\d.)]+\s*", "", l).strip() for l in (m.group(1).splitlines() if m else []) if l.strip()]
+    know = mem_paths(room)[1]
+    saved = [l for l in lessons if l and mem_add(know, f"[{kind}: {title[:30]}] {l}", who)]
+    if saved:
+        add(room, "진행", f"노하우 {len(saved)}개를 메모리/노하우.md에 쌓았습니다")
 
 
 ROLES = [("초안", "핵심 주장과 구체안을 낸다"), ("검증", "앞 의견의 사실·수치·실행 가능성을 확인한다"),
@@ -1099,6 +1608,15 @@ def handle_user(room, text, files=None):
         rounds = min(int(m.group(1) or DEBATE_ROUNDS), 10)
         topic = m.group(2).strip() or "직전 대화 내용"
         return threading.Thread(target=debate, args=(room, topic, rounds), daemon=True).start()
+    m = re.match(r"@기억\s+(전체\s+)?(.+)", text, re.S)
+    if m:
+        path = GLOBAL_MEM if m.group(1) else mem_paths(room)[0]
+        ok = mem_add(path, m.group(2), "나")
+        return add(room, "진행", ("기억했습니다" if ok else "이미 기억하고 있습니다") + (" (모든 프로젝트 공통)" if m.group(1) else " (이 프로젝트)"))
+    m = re.match(r"@잊어\s+(.+)", text, re.S)
+    if m:
+        n = mem_forget(room, m.group(1).strip())
+        return add(room, "진행", f"'{m.group(1).strip()}'가 들어간 기억 {n}줄을 지웠습니다")
     if text.startswith("@그만"):
         stop_room(room)
         return add(room, "진행", "중지합니다 — 실행 중인 AI는 5초 안에 멈추고, 대기 중인 일은 시작하지 않습니다")
@@ -1164,11 +1682,21 @@ dialog{border:0;border-radius:12px;width:min(580px,94vw);padding:16px}dialog::ba
 .ar{border-bottom:1px solid #eee;padding:9px 0;font-size:14px}.ar code{display:block;margin:4px 0;font-size:12px;background:#f4f4f6;padding:4px 6px;border-radius:4px;word-break:break-all}
 .ar button,#agclose{padding:4px 10px;margin-right:4px;background:#eee;font-weight:400}.ar pre{white-space:pre-wrap;font-size:12px;background:#fffbe0;padding:6px;margin:6px 0 0;border-radius:4px}
 #agf{display:flex;gap:6px;margin-top:12px;flex-wrap:wrap}#agf input{padding:7px;border:1px solid #ccd;border-radius:6px;font:inherit}#an{width:110px}#ac{flex:1;min-width:160px}#am{width:170px}#ak{flex:1;min-width:200px}#arole{flex:1;min-width:200px}#ap{padding:7px;border:1px solid #ccd;border-radius:6px;font:inherit}#acol{width:44px;padding:2px}
-.chk{display:flex;align-items:center;gap:4px;font-size:13px}.meta{font-size:12px;color:#556;margin-bottom:4px}
+.chk{display:flex;align-items:center;gap:4px;font-size:13px}
+.mrow{display:flex;align-items:center;gap:6px;font-size:13px;margin:2px 0 4px}.msel{font:inherit;font-size:13px;padding:4px 6px;border:1px solid #ccd;border-radius:6px;max-width:100%}
+.msel.hl{outline:3px solid #fee500}.meta{font-size:12px;color:#556;margin-bottom:4px}
 .hint{font-size:12px;color:#667;margin:8px 0}
 .sp{border:1px solid #eee;border-radius:8px;padding:8px 10px;margin-top:10px}.sp h4{margin:0 0 4px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap}
 .sp .dir{font-size:11px;color:#778;word-break:break-all}.sp a{display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:3px 0;color:#225;text-decoration:none;border-bottom:1px dashed #f0f0f0}
 .sp a span:last-child{color:#889;white-space:nowrap;font-size:11px}.sp button,.sp label.up{padding:3px 9px;background:#eee;font-weight:400;font-size:12px;border-radius:6px;cursor:pointer}
+.xrow{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}.xrow button{padding:7px 12px}
+.xi{border:1px solid #eee;border-radius:8px;padding:7px 10px;margin-top:6px;font-size:13px}.xi b{margin-right:6px}.xi .d{font-size:12px;color:#667;word-break:break-all;margin:2px 0}
+.xi .ags{display:flex;gap:4px;flex-wrap:wrap;margin-top:4px}.xi .ags span{font-size:11px;padding:2px 8px;border-radius:10px;background:#eee;cursor:pointer;color:#888}
+.xi .ags span.on{background:#dff3e8;color:#126b45;font-weight:700}.xi button{float:right;padding:2px 8px;font-size:12px;background:#f4f4f4;font-weight:400}
+details{margin-top:6px}summary{cursor:pointer;font-size:13px;color:#335}.xform{display:flex;flex-direction:column;gap:6px;margin-top:6px}
+.xform input,.xform textarea{padding:7px;border:1px solid #ccd;border-radius:6px;font:inherit;font-size:13px}.xform textarea{min-height:60px}
+.xform button{align-self:flex-start;padding:6px 14px}label.up{cursor:pointer;margin-right:6px}
+.memta{width:100%;min-height:110px;padding:8px;border:1px solid #ccd;border-radius:6px;font:inherit;font-size:13px;box-sizing:border-box}
 .card{border:1px solid #eee;border-left:5px solid #bbb;border-radius:8px;padding:8px 10px;margin-top:8px;font-size:13px}
 .card b{margin-right:6px}.card button{margin:6px 6px 0 0;padding:4px 10px}.card .st{float:right;font-size:12px;font-weight:700}.card pre{white-space:pre-wrap;font-size:12px;background:#f8f8fa;padding:6px;border-radius:4px;max-height:140px;overflow:auto;margin:6px 0 0}
 .s-진행중{border-left-color:#f0ad00}.s-검증중{border-left-color:#3b82f6}.s-완료{border-left-color:#10a37f}.s-반려,.s-실패,.s-검증불가{border-left-color:#d33}
@@ -1189,12 +1717,12 @@ dialog{border:0;border-radius:12px;width:min(580px,94vw);padding:16px}dialog::ba
  display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 @media(max-width:600px){.bub{font-size:10px;padding:0 6px;border-block-width:3px;-webkit-line-clamp:2}}
 </style></head><body>
-<header><select id="room"></select><button id="new" type="button">+ 새 방</button><button id="mng" type="button">AI 관리</button><button id="fbtn" type="button">파일·도구</button><button id="cbtn" type="button">작업 카드</button><span id="dir"></span>
+<header><select id="room"></select><button id="new" type="button">+ 새 방</button><button id="mng" type="button">AI 관리</button><button id="fbtn" type="button">파일·도구</button><button id="cbtn" type="button">작업 카드</button><button id="xbtn" type="button">확장</button><button id="membtn" type="button">메모리</button><span id="dir"></span>
 <label id="ownl">공용 폴더 담당 <select id="owner"></select></label></header>
 <dialog id="ag"><div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:17px">AI 관리</b>
 <span><button type="button" id="updall">전체 업데이트</button> <button type="button" id="chkall">전체 점검</button></span></div><div id="aglist"></div>
 <form id="agf"><input id="an" placeholder="이름 (예: 오퍼스)" required><input id="ac" placeholder="명령 (예: claude -p)" required>
-<input id="am" list="ml" placeholder="모델 (비우면 기본)"><datalist id="ml"></datalist>
+<input id="am" list="ml" placeholder="모델 (예: Opus 5.5 · 비우면 기본)"><datalist id="ml"></datalist>
 <input id="ak" type="password" autocomplete="off" placeholder="API 키 (선택 · 비우면 유지 · - 는 삭제)">
 <select id="ap"><option value="read">읽기 전용</option><option value="edit">파일 수정</option><option value="full">전체 권한 (실행·빌드·설치)</option></select>
 <input id="arole" placeholder="특기 (선택, 예: 코딩·디버깅 / 문서·PPT / 리더)">
@@ -1204,6 +1732,34 @@ dialog{border:0;border-radius:12px;width:min(580px,94vw);padding:16px}dialog::ba
 같은 이름으로 저장하면 수정됩니다. 대화 내용은 표준입력(stdin)으로 전달됩니다.<br>PATH에 없는 명령은 전체 경로로 넣으세요 (예: "C:\\tools\\qwen.exe" -p)</p>
 <label class="chk hint"><input type="checkbox" id="lan"> 같은 와이파이(사설망)에서도 접속 허용 — 끄면 이 PC와 Tailscale에서만 접속 (이 PC에서만 바꿀 수 있음)</label>
 <div style="text-align:right"><button type="button" id="agclose">닫기</button></div></dialog>
+<dialog id="xd"><div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:17px">확장 — MCP · 스킬 · 플러그인</b>
+<button type="button" id="xclose">닫기</button></div>
+<p class="hint">한 번 등록하면 클로드·코덱스·제미나이에 모두 적용됩니다 (각 CLI의 전역 설정은 그대로). 항목마다 적용할 AI를 고를 수 있습니다.</p>
+<div class="xrow"><button type="button" class="fix" id="xpre">추천 확장 설치 (브라우저·유튜브·영상 편집·비서)</button><button type="button" id="xloc">내 CLI 설정에서 가져오기</button></div>
+<div class="h3">MCP 서버</div><div id="xmcp"></div>
+<details><summary>MCP 추가</summary><div class="xform">
+<input id="mn" placeholder="이름 (영문, 예: notion)"><input id="ml2" placeholder="실행 명령 (예: npx -y @playwright/mcp@latest) 또는 URL (https://…)">
+<textarea id="menv" placeholder="환경변수·헤더 (한 줄에 KEY=VALUE, 예: API_KEY=xxx)"></textarea><button type="button" id="madd">추가</button>
+<textarea id="mjson" placeholder='또는 문서의 JSON을 그대로 붙여넣기: {"mcpServers": {"이름": {"command": "npx", "args": [...]}}}'></textarea><button type="button" id="mjs">JSON 가져오기</button></div></details>
+<div class="h3">스킬</div><div id="xsk"></div>
+<details><summary>스킬 추가</summary><div class="xform">
+<span><label class="up chip">SKILL.md 폴더 올리기<input type="file" id="skd" webkitdirectory multiple hidden></label>
+<label class="up chip">.skill · .zip 올리기<input type="file" id="skz" accept=".zip,.skill" hidden></label></span>
+<input id="skn" placeholder="직접 작성 — 이름"><input id="skdesc" placeholder="언제 쓰는지 (설명)"><textarea id="skb" placeholder="지침 내용 (마크다운)"></textarea><button type="button" id="skadd">스킬 저장</button></div></details>
+<div class="h3">플러그인</div><div id="xpl"></div>
+<details><summary>플러그인 설치</summary><div class="xform">
+<input id="plu" placeholder="Git 주소 또는 계정/저장소 (Claude 플러그인·마켓플레이스, Gemini 확장, 스킬 모음)"><button type="button" id="pladd">설치</button>
+<span><label class="up chip">플러그인 폴더 올리기<input type="file" id="pld" webkitdirectory multiple hidden></label>
+<label class="up chip">.zip 올리기<input type="file" id="plz" accept=".zip" hidden></label></span></div></details>
+<div id="xmsg" class="msg"></div></dialog>
+<dialog id="memd"><div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:17px">메모리 · 노하우</b>
+<button type="button" id="memclose">닫기</button></div>
+<p class="hint">모든 AI가 매번 읽습니다. 채팅에서 <b>@기억 내용</b>(이 프로젝트) · <b>@기억 전체 내용</b>(모든 프로젝트) · <b>@잊어 단어</b>로도 관리할 수 있고,
+AI가 답에 '[기억] …'을 쓰면 자동 저장, 작업·토론이 끝나면 '배운 점'이 노하우에 쌓입니다.</p>
+<div class="h3">이 프로젝트 메모리</div><textarea id="mem_project" class="memta"></textarea>
+<div class="h3">이 프로젝트 노하우</div><textarea id="mem_knowhow" class="memta"></textarea>
+<div class="h3">모든 프로젝트 공통 메모리</div><textarea id="mem_global" class="memta"></textarea>
+<div style="text-align:right;margin-top:8px"><button type="button" class="fix" id="memsave">저장</button></div></dialog>
 <dialog id="cd"><div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:17px">작업 카드</b>
 <button type="button" id="cclose">닫기</button></div><p class="hint">리더가 일을 맡기는 순간 카드가 생기고, 다른 AI의 검증을 통과해야 '완료'가 됩니다.</p><div id="clist"></div></dialog>
 <dialog id="fd"><div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:17px">작업 공간 파일</b>
@@ -1304,7 +1860,7 @@ async function check(a,box){box.hidden=false;box.innerHTML='';box.className='res
   (r.fixes||[]).forEach(f=>box.append(btn(f.label,async e=>{
    if(f.action==='ui_link')return window.open(f.url,'_blank');
    if(f.action==='ui_key'){edit(a,ak);ak.placeholder='여기에 API 키를 붙여넣고 [저장]';return}
-   if(f.action==='ui_model'){edit(a,am);am.value='';am.placeholder='모델 선택 또는 입력 (비우면 기본)';return}
+   if(f.action==='ui_model'){const s=box.parentElement.querySelector('.msel');s.focus();s.scrollIntoView({block:'center'});s.classList.add('hl');return}
    if(f.action==='ui_edit')return edit(a);
    e.target.disabled=true;const x=await post('agents/fix',{name:a.name,action:f.action});
    const m=document.createElement('div');m.className='msg';m.textContent=x.msg;box.append(m);e.target.disabled=false;
@@ -1312,7 +1868,16 @@ async function check(a,box){box.hidden=false;box.innerHTML='';box.className='res
   box.append(btn('다시 점검',()=>check(a,box)))}}
 let MODELS={};const am=document.getElementById('am'),ak=document.getElementById('ak'),ap=document.getElementById('ap'),arole=document.getElementById('arole'),ml=document.getElementById('ml');
 const baseOf=c=>(((c.trim().match(/^"([^"]+)"/)||[])[1])||c.trim().split(/\\s+/)[0]||'').split(/[\\\\/]/).pop().replace(/\\.(exe|cmd|bat)$/i,'').toLowerCase();
-function fillModels(){ml.innerHTML='';(MODELS[baseOf(ac.value)]||[]).forEach(m=>{const o=document.createElement('option');o.value=m;ml.append(o)})}
+function fillModels(){ml.innerHTML='';(MODELS[baseOf(ac.value)]||[]).forEach(([id,label])=>{const o=document.createElement('option');o.value=id;o.label=label;ml.append(o)})}
+function modelPick(a,box){const s=document.createElement('select');s.className='msel';
+ const opts=[['','기본 모델']].concat(MODELS[baseOf(a.cmd)]||[]);
+ if(a.model&&!opts.some(o=>o[0]===a.model))opts.push([a.model,a.model]);opts.push(['__custom','직접 입력…']);
+ opts.forEach(([id,label])=>{const o=document.createElement('option');o.value=id;o.textContent=label+(id&&id!=='__custom'&&id!==label?'  ('+id+')':'');s.append(o)});
+ s.value=a.model||'';
+ s.onchange=async()=>{let m=s.value;if(m==='__custom'){m=prompt('모델 이름 (예: Opus 5.5, gpt-6.2-sol)',a.model||'');if(m===null){s.value=a.model||'';return}}
+  const r=await post('agents',{name:a.name,cmd:a.cmd,model:m,key:'',perm:a.perm,role:a.role,color:a.color});
+  if(r.error){alert(r.error);s.value=a.model||'';return}a.model=r.model;agChanged=true;await loadAgents();
+  const i=[...aglist.querySelectorAll('.ar b')].findIndex(b=>b.textContent===a.name);if(i>=0)checks[i]()};return s}
 function edit(a,focus){an.value=a.name;ac.value=a.cmd;am.value=a.model;ap.value=a.perm;arole.value=a.role;acol.value=a.color;ak.value='';fillModels();
  (focus||ac).focus();(focus||ac).scrollIntoView({block:'center'})}
 async function loadAgents(){const j=await (await fetch('agents')).json(),as=j.agents;MODELS=j.models;aglist.innerHTML='';checks=[];
@@ -1321,9 +1886,10 @@ async function loadAgents(){const j=await (await fetch('agents')).json(),as=j.ag
   const st=document.createElement('span');st.className=a.found?'ok':'no';st.textContent=a.found?'  ✓ 명령 찾음':'  ✗ 명령 없음';
   const c=document.createElement('code');c.textContent=a.cmd;const box=document.createElement('div');box.hidden=true;
   const meta=document.createElement('div');meta.className='meta';
-  meta.textContent='모델: '+(a.model||'기본')+' · '+{read:'읽기 전용',edit:'파일 수정',full:'전체 권한'}[a.perm]+(a.role?' · 특기: '+a.role:'')+(a.has_key?' · API 키 설정됨':'');
+  const ml2=document.createElement('label');ml2.className='mrow';ml2.append('모델 ',modelPick(a,box));
+  meta.textContent={read:'읽기 전용',edit:'파일 수정',full:'전체 권한'}[a.perm]+(a.role?' · 특기: '+a.role:'')+(a.has_key?' · API 키 설정됨':'');
   checks.push(()=>check(a,box));
-  d.append(h,st,c,meta,btn('점검',()=>check(a,box)),
+  d.append(h,st,c,ml2,meta,btn('점검',()=>check(a,box)),
    btn('수정',()=>edit(a)),...(a.updatable?[btn('업데이트',async()=>alert((await post('agents/update',{name:a.name})).msg))]:[]),
    btn('삭제',async()=>{if(confirm(a.name+' 삭제할까요?')){await post('agents/delete',{name:a.name});agChanged=true;loadAgents()}}),box);
   aglist.append(d)})}
@@ -1349,6 +1915,7 @@ async function loadTools(){tlist.textContent='점검 중…';const ts=await (awa
   tlist.append(r)})}
 const cd=document.getElementById('cd'),clist=document.getElementById('clist');
 /*__CARDS__*/
+/*__EXT__*/
 document.getElementById('cbtn').onclick=()=>{loadCards();cd.showModal()};
 document.getElementById('cclose').onclick=()=>cd.close();
 document.getElementById('fbtn').onclick=()=>{loadFiles();fd.showModal()};
@@ -1478,6 +2045,56 @@ async function loadCards(){const j=await (await fetch('cards?room='+q(room))).js
  if(!cs.length&&!ps.length)clist.innerHTML='<p class="hint">아직 카드가 없습니다. @작업 으로 일을 맡겨 보세요.</p>'}
 """
 PAGE = PAGE.replace("/*__RENDER__*/", RENDER_JS).replace("/*__SEND__*/", SEND_JS).replace("/*__CARDS__*/", CARDS_JS)
+EXT_JS = r"""
+const xd=document.getElementById('xd'),xmsg=document.getElementById('xmsg');
+const say=r=>{xmsg.textContent=r.error||r.msg||'';xmsg.style.color=r.error?'#c22':'#225'};
+function agChips(kind,it,all){const w=document.createElement('div');w.className='ags';
+ const on=n=>it.agents==='all'||(it.agents||[]).includes(n);
+ const a=document.createElement('span');a.textContent='모든 AI';a.className=it.agents==='all'?'on':'';
+ a.onclick=async()=>{await post('ext/agents',{kind,name:it.name,agents:'all'});loadExt()};w.append(a);
+ all.forEach(n=>{const c=document.createElement('span');c.textContent=n;c.className=on(n)&&it.agents!=='all'?'on':'';
+  c.onclick=async()=>{let cur=it.agents==='all'?[]:[...it.agents];cur=cur.includes(n)?cur.filter(x=>x!==n):cur.concat(n);
+   await post('ext/agents',{kind,name:it.name,agents:cur.length?cur:'all'});loadExt()};w.append(c)});return w}
+function xItem(kind,it,all,title,desc){const d=document.createElement('div');d.className='xi';
+ d.append(btn('삭제',async()=>{if(confirm(it.name+' 삭제할까요?')){say(await post('ext/delete',{kind,name:it.name}));loadExt()}}));
+ const b=document.createElement('b');b.textContent=title;d.append(b);
+ if(it.plugin){const p=document.createElement('span');p.className='chip';p.textContent='플러그인: '+it.plugin;d.append(p)}
+ const dd=document.createElement('div');dd.className='d';dd.textContent=desc;d.append(dd);
+ if(all)d.append(agChips(kind,it,all));return d}
+async function loadExt(){const j=await (await fetch('ext')).json();
+ const xm=document.getElementById('xmcp'),xs=document.getElementById('xsk'),xp=document.getElementById('xpl');xm.innerHTML=xs.innerHTML=xp.innerHTML='';
+ j.mcp.forEach(m=>xm.append(xItem('mcp',m,j.agents,m.name+(m.type==='http'?' (URL)':''),m.what+(m.env.length?'  · 설정값: '+m.env.join(', '):''))));
+ j.skills.forEach(k=>xs.append(xItem('skills',k,j.agents,k.name,k.description||'(설명 없음)')));
+ j.plugins.forEach(p=>xp.append(xItem('plugins',p,null,p.name,p.source+' · 스킬 '+p.skills+'개 · MCP '+p.mcp+'개')));
+ if(!j.mcp.length)xm.innerHTML='<p class="hint">없음 — [추천 확장 설치]나 [MCP 추가]로 등록하세요</p>';
+ if(!j.skills.length)xs.innerHTML='<p class="hint">없음</p>';if(!j.plugins.length)xp.innerHTML='<p class="hint">없음</p>'}
+async function stageUp(files,relOf){const batch='b'+Date.now();for(const f of files)
+ await fetch('ext/upload?batch='+batch+'&name='+q(relOf(f)),{method:'POST',body:f});return batch}
+async function busyDo(el,fn){el.disabled=true;xmsg.textContent='처리 중…';xmsg.style.color='#225';try{say(await fn())}finally{el.disabled=false;loadExt()}}
+document.getElementById('xbtn').onclick=()=>{loadExt();xmsg.textContent='';xd.showModal()};
+document.getElementById('xclose').onclick=()=>xd.close();
+document.getElementById('xpre').onclick=e=>busyDo(e.target,()=>post('ext/presets',{}));
+document.getElementById('xloc').onclick=e=>busyDo(e.target,()=>post('ext/local',{}));
+document.getElementById('madd').onclick=e=>busyDo(e.target,()=>post('ext/mcp',{name:document.getElementById('mn').value.trim(),
+ line:document.getElementById('ml2').value.trim(),env:document.getElementById('menv').value,agents:'all'}));
+document.getElementById('mjs').onclick=e=>busyDo(e.target,()=>post('ext/mcp_json',{json:document.getElementById('mjson').value}));
+document.getElementById('skadd').onclick=e=>busyDo(e.target,()=>post('ext/skill',{name:document.getElementById('skn').value.trim(),
+ description:document.getElementById('skdesc').value.trim(),body:document.getElementById('skb').value,agents:'all'}));
+const skd=document.getElementById('skd'),skz=document.getElementById('skz'),pld=document.getElementById('pld'),plz=document.getElementById('plz');
+skd.onchange=()=>busyDo(skd,async()=>post('ext/install',{kind:'skill',batch:await stageUp([...skd.files],f=>f.webkitRelativePath)}));
+skz.onchange=()=>busyDo(skz,async()=>post('ext/install',{kind:'skill',batch:await stageUp([...skz.files],f=>f.name)}));
+pld.onchange=()=>busyDo(pld,async()=>post('ext/install',{kind:'plugin',batch:await stageUp([...pld.files],f=>f.webkitRelativePath)}));
+plz.onchange=()=>busyDo(plz,async()=>post('ext/install',{kind:'plugin',name:(plz.files[0]||{}).name.replace(/\.zip$/i,''),batch:await stageUp([...plz.files],f=>f.name)}));
+document.getElementById('pladd').onclick=e=>busyDo(e.target,()=>post('ext/install',{kind:'plugin',url:document.getElementById('plu').value.trim()}));
+const memd=document.getElementById('memd');
+document.getElementById('membtn').onclick=async()=>{const j=await (await fetch('memory?room='+q(room))).json();
+ ['project','knowhow','global'].forEach(k=>document.getElementById('mem_'+k).value=j[k]);memd.showModal()};
+document.getElementById('memclose').onclick=()=>memd.close();
+document.getElementById('memsave').onclick=async e=>{e.target.disabled=true;
+ for(const k of ['project','knowhow','global'])await post('memory',{room,which:k,text:document.getElementById('mem_'+k).value});
+ e.target.disabled=false;e.target.textContent='저장됨 ✓';setTimeout(()=>e.target.textContent='저장',1500)};
+"""
+PAGE = PAGE.replace("/*__EXT__*/", EXT_JS)
 
 
 TAILSCALE = [ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48")]
@@ -1575,6 +2192,21 @@ class Handler(BaseHTTPRequestHandler):
                                     "pending": [p for p in pending_of(room) if p["status"] != "처리"]})
         if u.path == "/settings":
             return self.reply(200, SETTINGS)
+        if u.path == "/ext":
+            return self.reply(200, {"agents": list(AGENTS),
+                "mcp": [{"name": n, "type": v["type"], "what": v.get("url") or " ".join([v.get("command", "")] + v.get("args", [])),
+                         "env": list(v.get("env", {})) + list(v.get("headers", {})), "agents": v.get("agents", "all"), "plugin": v.get("plugin", "")}
+                        for n, v in EXT["mcp"].items()],
+                "skills": [{"name": n, "description": v["description"], "path": v["path"], "agents": v.get("agents", "all"),
+                            "plugin": v.get("plugin", "")} for n, v in EXT["skills"].items()],
+                "plugins": [{"name": n, "source": v["source"], "skills": len(v["skills"]), "mcp": len(v["mcp"])} for n, v in EXT["plugins"].items()]})
+        if u.path == "/memory":
+            room = q.get("room", [""])[0]
+            if room not in rooms:
+                return self.reply(404, {})
+            mem, know = mem_paths(room)
+            return self.reply(200, {"project": tail(mem, 10 ** 7), "knowhow": tail(know, 10 ** 7), "global": tail(GLOBAL_MEM, 10 ** 7),
+                                    "paths": [mem, know, GLOBAL_MEM]})
         if u.path == "/fileref":
             full = resolve_ref(q.get("room", [""])[0], q.get("who", [""])[0], q.get("path", [""])[0])
             return self.serve_file(full) if full else self.reply(404, "파일을 찾지 못했습니다", "text/plain")
@@ -1628,6 +2260,15 @@ class Handler(BaseHTTPRequestHandler):
             with open(full, "wb") as f:
                 f.write(raw)
             return self.reply(200, {"path": os.path.relpath(full, root).replace("\\", "/")})
+        if path == "/ext/upload":
+            batch = re.sub(r"[^0-9A-Za-z_]", "", q.get("batch", [""])[0])[:40]
+            parts = [x for x in q.get("name", [""])[0].replace("\\", "/").split("/") if x not in ("", ".")]
+            if not batch or not parts or any(x == ".." or ":" in x for x in parts):
+                return self.reply(400, {"error": "잘못된 경로"})
+            full = os.path.join(STAGE_DIR, batch, *parts)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            open(full, "wb").write(raw)
+            return self.reply(200, {})
         body = json.loads(raw or b"{}")
         if path == "/rooms":
             err = new_room(body.get("name", "").strip(), body.get("dir", "").strip())
@@ -1638,7 +2279,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"error": "이름은 공백·@ 없이 12자 이내 (나·모두·토론·작업·그만·진행 제외)"})
             if not cmd:
                 return self.reply(200, {"error": "명령을 입력하세요"})
-            model, key = body.get("model", "").strip(), body.get("key", "").strip()
+            model, key = normalize_model(cmd, body.get("model", "")), body.get("key", "").strip()
             if not re.fullmatch(r"[\w.\-:/\[\]]{0,80}", model):
                 return self.reply(200, {"error": "모델 이름에 쓸 수 없는 글자가 있습니다"})
             old = AGENTS.get(name, {})
@@ -1658,7 +2299,7 @@ class Handler(BaseHTTPRequestHandler):
             AGENTS[name] = agent
             HEALTH.pop(name, None)
             save_agents()
-            return self.reply(200, {"note": note})
+            return self.reply(200, {"note": note, "model": model})
         if path == "/agents/delete":
             AGENTS.pop(body.get("name", ""), None)
             save_agents()
@@ -1694,6 +2335,8 @@ class Handler(BaseHTTPRequestHandler):
             SETTINGS["allow_lan"] = bool(body.get("allow_lan")) and ipaddress.ip_address(self.client_address[0]).is_loopback
             save_json(SETTINGS_FILE, SETTINGS)
             return self.reply(200, SETTINGS)
+        if path.startswith("/ext/") or path == "/memory":
+            return self.reply(200, ext_post(path, body))
         if path == "/hold/drop":
             room = body.get("room", "")
             if room in rooms:
@@ -1719,6 +2362,7 @@ if __name__ == "__main__":
     PORT = int(os.environ.get("AI_ROOM_PORT", PORT))   # 별도 포트로 시험 실행: set AI_ROOM_PORT=8788
     os.makedirs(ROOMS, exist_ok=True)
     SETTINGS.update(load_json(SETTINGS_FILE, {}))
+    EXT.update(load_json(EXT_FILE, {}))
     AGENTS.update(load_json(AGENTS_FILE, None) or DEFAULT_AGENTS)
     save_agents()
     if os.path.exists(KEYFILE):
